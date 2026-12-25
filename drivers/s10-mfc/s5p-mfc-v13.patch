@@ -1,0 +1,1167 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+MFC v13 changes to mainline s5p-mfc, from
+github.com/omnipha/linux-samsung-s10-exynos9820 at
+f8041259983f16101087ac39fad4cf1fed0bd948.
+
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v12.h	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/regs-mfc-v12.h	2026-12-25 14:30:55.367649525 +0100
+@@ -29,6 +29,13 @@
+ #define MFC_CHROMA_PAD_BYTES_V12        256
+ #define S5P_FIMV_D_ALIGN_PLANE_SIZE_V12 256
+ 
++/* MFCv13 (Exynos9820) variant defines */
++#define MFC_OTHER_DEC_CTX_BUF_SIZE_V13	(50 * SZ_1K)
++#define MFC_HEVC_ENC_CTX_BUF_SIZE_V13	(50 * SZ_1K)
++#define MFC_OTHER_ENC_CTX_BUF_SIZE_V13	(50 * SZ_1K)
++#define MFC_VERSION_V13			0xD0
++#define S5P_FIMV_CODEC_CLEAR_CTX_MEM_V13	BIT(16)
++
+ /* Encoder buffer size for MFCv12 */
+ #define ENC_V120_BASE_SIZE(x, y) \
+ 	((((x) + 3) * ((y) + 3) * 8) \
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/regs-mfc-v7.h	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/regs-mfc-v7.h	2026-12-25 14:30:55.368293025 +0100
+@@ -27,6 +27,7 @@
+ #define S5P_FIMV_E_ENCODED_SOURCE_THIRD_ADDR_V7		0xfa78
+ 
+ #define S5P_FIMV_E_VP8_OPTIONS_V7			0xfdb0
++#define S5P_FIMV_E_VP8_OPT_IVF_HEADER_DISABLE_V7	BIT(12)
+ #define S5P_FIMV_E_VP8_FILTER_OPTIONS_V7		0xfdb4
+ #define S5P_FIMV_E_VP8_GOLDEN_FRAME_OPTION_V7		0xfdb8
+ #define S5P_FIMV_E_VP8_NUM_T_LAYER_V7			0xfdc4
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc.c	2026-12-25 14:30:55.369451910 +0100
+@@ -163,25 +163,21 @@
+ 	add_timer(&dev->watchdog_timer);
+ }
+ 
+-static void s5p_mfc_watchdog_worker(struct work_struct *work)
++/*
++ * Reset MFC hardware after a timeout while tearing down or recovering hung work.
++ * Caller must hold dev->mfc_mutex (or be the watchdog worker after trylock).
++ */
++static void s5p_mfc_recover_hw(struct s5p_mfc_dev *dev)
+ {
+-	struct s5p_mfc_dev *dev;
+ 	struct s5p_mfc_ctx *ctx;
+ 	unsigned long flags;
+-	int mutex_locked;
+ 	int i, ret;
+ 
+-	dev = container_of(work, struct s5p_mfc_dev, watchdog_work);
+-
+-	mfc_err("Driver timeout error handling\n");
+-	/*
+-	 * Lock the mutex that protects open and release.
+-	 * This is necessary as they may load and unload firmware.
+-	 */
+-	mutex_locked = mutex_trylock(&dev->mfc_mutex);
+-	if (!mutex_locked)
+-		mfc_err("Error: some instance may be closing/opening\n");
+ 	spin_lock_irqsave(&dev->irqlock, flags);
++	if (!test_bit(0, &dev->hw_lock)) {
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++		return;
++	}
+ 
+ 	s5p_mfc_clock_off(dev);
+ 
+@@ -196,6 +192,7 @@
+ 		wake_up_ctx(ctx, S5P_MFC_R2H_CMD_ERR_RET, 0);
+ 	}
+ 	clear_bit(0, &dev->hw_lock);
++	atomic_set(&dev->watchdog_cnt, 0);
+ 	spin_unlock_irqrestore(&dev->irqlock, flags);
+ 
+ 	/* De-init MFC */
+@@ -209,7 +206,7 @@
+ 		ret = s5p_mfc_load_firmware(dev);
+ 		if (ret) {
+ 			mfc_err("Failed to reload FW\n");
+-			goto unlock;
++			return;
+ 		}
+ 		s5p_mfc_clock_on(dev);
+ 		ret = s5p_mfc_init_hw(dev);
+@@ -217,7 +214,81 @@
+ 		if (ret)
+ 			mfc_err("Failed to reinit FW\n");
+ 	}
+-unlock:
++}
++
++static bool s5p_mfc_ctx_has_hw_lock(struct s5p_mfc_ctx *ctx)
++{
++	struct s5p_mfc_dev *dev = ctx->dev;
++	unsigned long flags;
++	bool active;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	active = test_bit(0, &dev->hw_lock) && dev->curr_ctx == ctx->num;
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	return active;
++}
++
++/*
++ * Unschedule @ctx and wait until MFC hardware is no longer executing it before
++ * vb2 unmaps its DMA buffers. If hardware times out holding hw_lock for @ctx,
++ * reset MFC so IOMMU mappings are never pulled from under an active RISC.
++ */
++bool s5p_mfc_quiesce_ctx(struct s5p_mfc_ctx *ctx, bool *aborted)
++{
++	struct s5p_mfc_dev *dev = ctx->dev;
++	unsigned long flags;
++	bool need_wait = false;
++	bool did_abort = false;
++
++	spin_lock_irqsave(&dev->irqlock, flags);
++	clear_work_bit(ctx);
++	if (test_bit(0, &dev->hw_lock) && dev->curr_ctx == ctx->num) {
++		if (ctx->state == MFCINST_FINISHING ||
++		    ctx->state == MFCINST_RUNNING) {
++			ctx->state = MFCINST_ABORT;
++			did_abort = true;
++		}
++		need_wait = true;
++	}
++	spin_unlock_irqrestore(&dev->irqlock, flags);
++
++	if (aborted)
++		*aborted = did_abort;
++
++	if (!need_wait)
++		return ctx->state != MFCINST_ERROR;
++
++	if (!wait_event_timeout(ctx->queue, !s5p_mfc_ctx_has_hw_lock(ctx),
++				msecs_to_jiffies(MFC_INT_TIMEOUT)) &&
++	    s5p_mfc_ctx_has_hw_lock(ctx)) {
++		mfc_err("Timed out waiting for MFC idle (ctx %d, state %d); resetting HW\n",
++			ctx->num, ctx->state);
++		s5p_mfc_recover_hw(dev);
++		if (aborted)
++			*aborted = false;
++		return false;
++	}
++
++	return ctx->state != MFCINST_ERROR;
++}
++
++static void s5p_mfc_watchdog_worker(struct work_struct *work)
++{
++	struct s5p_mfc_dev *dev;
++	int mutex_locked;
++
++	dev = container_of(work, struct s5p_mfc_dev, watchdog_work);
++
++	mfc_err("Driver timeout error handling\n");
++	/*
++	 * Lock the mutex that protects open and release.
++	 * This is necessary as they may load and unload firmware.
++	 */
++	mutex_locked = mutex_trylock(&dev->mfc_mutex);
++	if (!mutex_locked)
++		mfc_err("Error: some instance may be closing/opening\n");
++	s5p_mfc_recover_hw(dev);
+ 	if (mutex_locked)
+ 		mutex_unlock(&dev->mfc_mutex);
+ }
+@@ -229,6 +300,7 @@
+ 
+ 	ctx->state = MFCINST_FINISHED;
+ 	ctx->sequence++;
++	ctx->eos_pending = list_empty(&ctx->dst_queue);
+ 	while (!list_empty(&ctx->dst_queue)) {
+ 		dst_buf = list_entry(ctx->dst_queue.next,
+ 				     struct s5p_mfc_buf, list);
+@@ -438,6 +510,7 @@
+ 						get_consumed_stream, dev);
+ 		if (ctx->codec_mode != S5P_MFC_CODEC_H264_DEC &&
+ 			ctx->codec_mode != S5P_MFC_CODEC_VP8_DEC &&
++			ctx->codec_mode != S5P_MFC_CODEC_HEVC_DEC &&
+ 			ctx->consumed_stream + STUFF_BYTE <
+ 			src_buf->b->vb2_buf.planes[0].bytesused) {
+ 			/* Run MFC again on the same buffer */
+@@ -545,9 +618,14 @@
+ 		else
+ 			ctx->state = MFCINST_HEAD_PARSED;
+ 
+-		if ((ctx->codec_mode == S5P_MFC_CODEC_H264_DEC ||
+-			ctx->codec_mode == S5P_MFC_CODEC_H264_MVC_DEC) &&
+-				!list_empty(&ctx->src_queue)) {
++		if (ctx->codec_mode == S5P_MFC_CODEC_VP8_DEC) {
++			/*
++			 * VP8 has no standalone sequence header; SEQ_HEADER
++			 * only parses the first keyframe header without
++			 * decoding it, so keep buffer 0 queued.
++			 */
++			ctx->head_processed = 0;
++		} else if (!list_empty(&ctx->src_queue)) {
+ 			struct s5p_mfc_buf *src_buf;
+ 
+ 			src_buf = list_entry(ctx->src_queue.next,
+@@ -630,8 +708,18 @@
+ 									list);
+ 		list_del(&mb_entry->list);
+ 		ctx->dst_queue_cnt--;
++		mb_entry->b->field = V4L2_FIELD_NONE;
++		mb_entry->b->flags |= V4L2_BUF_FLAG_LAST;
+ 		vb2_set_plane_payload(&mb_entry->b->vb2_buf, 0, 0);
+ 		vb2_buffer_done(&mb_entry->b->vb2_buf, VB2_BUF_STATE_DONE);
++		ctx->eos_pending = false;
++	} else {
++		/*
++		 * All capture buffers may be held by userspace when the last
++		 * frame finishes; defer the 0-byte V4L2_BUF_FLAG_LAST buffer
++		 * until userspace requeues a capture buffer.
++		 */
++		ctx->eos_pending = true;
+ 	}
+ 
+ 	clear_work_bit(ctx);
+@@ -1220,6 +1308,10 @@
+ 	struct device *dev = &mfc_dev->plat_dev->dev;
+ 	unsigned long mem_size = SZ_4M;
+ 
++	void *top_virt = NULL;
++	dma_addr_t top_dma = 0;
++	bool low_iova = false;
++
+ 	if (IS_ENABLED(CONFIG_DMA_CMA) || exynos_is_iommu_available(dev))
+ 		mem_size = SZ_8M;
+ 
+@@ -1230,8 +1322,31 @@
+ 	if (!mfc_dev->mem_bitmap)
+ 		return -ENOMEM;
+ 
++	/*
++	 * Top-down dma-iommu places the first allocation near the top of the
++	 * active DMA mask and caches the lowest allocated PFN in cached32_node.
++	 * MFCv13 rejects VB2 IOVAs below RISC_BASE_ADDRESS and also rejects
++	 * stream/CPB buffers at >= 0xff800000 with Interrupt Error 0x37.
++	 * Cap VB2 DMA/coherent masks to DMA_BIT_MASK(31) (allocating downward
++	 * from 0x7fffffff), hold a >=256 KiB top guard (bypassing iova rcache),
++	 * anchor the FW/context pool in the lower 1 GiB (DMA_BIT_MASK(30)),
++	 * restore coherent mask to DMA_BIT_MASK(31), and free the guard so
++	 * VB2 buffers allocate in [0x40000000, 0x7fffffff] above mem_base.
++	 */
++	if (exynos_is_iommu_available(dev) && IS_MFCV13(mfc_dev) &&
++	    !dma_set_mask_and_coherent(dev, DMA_BIT_MASK(31))) {
++		top_virt = dma_alloc_coherent(dev, SZ_256K, &top_dma,
++					      GFP_KERNEL);
++		low_iova = !dma_set_coherent_mask(dev, DMA_BIT_MASK(30));
++	}
++
+ 	mfc_dev->mem_virt = dma_alloc_coherent(dev, mem_size,
+ 					       &mfc_dev->mem_base, GFP_KERNEL);
++	if (low_iova)
++		dma_set_coherent_mask(dev, DMA_BIT_MASK(31));
++	if (top_virt)
++		dma_free_coherent(dev, SZ_256K, top_virt, top_dma);
++
+ 	if (!mfc_dev->mem_virt) {
+ 		bitmap_free(mfc_dev->mem_bitmap);
+ 		dev_err(dev, "failed to preallocate %ld MiB for the firmware and context buffers\n",
+@@ -1351,10 +1466,10 @@
+ 	}
+ 
+ 	/*
+-	 * Load fails if fs isn't mounted. Try loading anyway.
+-	 * _open() will load it, it fails now. Ignore failure.
++	 * Load fails if fs isn't mounted. Try loading anyway without
++	 * emitting probe-time firmware errors; _open() will load it later.
+ 	 */
+-	s5p_mfc_load_firmware(dev);
++	s5p_mfc_try_load_firmware(dev);
+ 
+ 	mutex_init(&dev->mfc_mutex);
+ 	init_waitqueue_head(&dev->queue);
+@@ -1705,6 +1820,32 @@
+ 	.num_clocks	= 1,
+ };
+ 
++static struct s5p_mfc_buf_size_v6 mfc_buf_size_v13 = {
++	.dev_ctx        = MFC_CTX_BUF_SIZE_V12,
++	.h264_dec_ctx   = MFC_H264_DEC_CTX_BUF_SIZE_V12,
++	.other_dec_ctx  = MFC_OTHER_DEC_CTX_BUF_SIZE_V13,
++	.h264_enc_ctx   = MFC_H264_ENC_CTX_BUF_SIZE_V12,
++	.hevc_enc_ctx   = MFC_HEVC_ENC_CTX_BUF_SIZE_V13,
++	.other_enc_ctx  = MFC_OTHER_ENC_CTX_BUF_SIZE_V13,
++};
++
++static struct s5p_mfc_buf_size buf_size_v13 = {
++	.fw     = MAX_FW_SIZE_V12,
++	.cpb    = MAX_CPB_SIZE_V12,
++	.priv   = &mfc_buf_size_v13,
++};
++
++static struct s5p_mfc_variant mfc_drvdata_v13 = {
++	.version        = MFC_VERSION_V13,
++	.version_bit    = MFC_V13_BIT,
++	.port_num       = MFC_NUM_PORTS_V12,
++	.buf_size       = &buf_size_v13,
++	.fw_name[0]     = "s5p-mfc-v13.fw",
++	.fw_name[1]     = "mfc_fw.bin",
++	.clk_names	= {"mfc"},
++	.num_clocks	= 1,
++};
++
+ static const struct of_device_id exynos_mfc_match[] = {
+ 	{
+ 		.compatible = "samsung,mfc-v5",
+@@ -1730,6 +1871,9 @@
+ 	}, {
+ 		.compatible = "tesla,fsd-mfc",
+ 		.data = &mfc_drvdata_v12,
++	}, {
++		.compatible = "samsung,exynos9820-mfc",
++		.data = &mfc_drvdata_v13,
+ 	},
+ 	{},
+ };
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_cmd_v6.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_cmd_v6.c	2026-12-25 14:30:55.371180988 +0100
+@@ -112,6 +112,9 @@
+ 	default:
+ 		codec_type = S5P_FIMV_CODEC_NONE_V6;
+ 	}
++	if (IS_MFCV13(dev))
++		codec_type |= S5P_FIMV_CODEC_CLEAR_CTX_MEM_V13;
++
+ 	mfc_write(dev, codec_type, S5P_FIMV_CODEC_TYPE_V6);
+ 	mfc_write(dev, ctx->ctx.dma, S5P_FIMV_CONTEXT_MEM_ADDR_V6);
+ 	mfc_write(dev, ctx->ctx.size, S5P_FIMV_CONTEXT_MEM_SIZE_V6);
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_common.h	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_common.h	2026-12-25 14:30:55.371705488 +0100
+@@ -653,6 +653,7 @@
+ 
+ 	enum s5p_mfc_inst_type type;
+ 	enum s5p_mfc_inst_state state;
++	bool eos_pending;
+ 	int inst_no;
+ 
+ 	/* Image parameters */
+@@ -781,6 +782,7 @@
+ void set_work_bit_irqsave(struct s5p_mfc_ctx *ctx);
+ int s5p_mfc_get_new_ctx(struct s5p_mfc_dev *dev);
+ void s5p_mfc_cleanup_queue(struct list_head *lh, struct vb2_queue *vq);
++bool s5p_mfc_quiesce_ctx(struct s5p_mfc_ctx *ctx, bool *aborted);
+ 
+ #define HAS_PORTNUM(dev)	(dev ? (dev->variant ? \
+ 				(dev->variant->port_num ? 1 : 0) : 0) : 0)
+@@ -790,6 +792,7 @@
+ #define IS_MFCV8_PLUS(dev)	((dev)->variant->version >= 0x80)
+ #define IS_MFCV10_PLUS(dev)	((dev)->variant->version >= 0xA0)
+ #define IS_MFCV12(dev)		((dev)->variant->version >= 0xC0)
++#define IS_MFCV13(dev)		((dev)->variant->version >= 0xD0)
+ #define FW_HAS_E_MIN_SCRATCH_BUF(dev) (IS_MFCV10_PLUS(dev))
+ 
+ #define MFC_V5_BIT	BIT(0)
+@@ -798,14 +801,16 @@
+ #define MFC_V8_BIT	BIT(3)
+ #define MFC_V10_BIT	BIT(5)
+ #define MFC_V12_BIT	BIT(7)
++#define MFC_V13_BIT	BIT(8)
+ 
+ #define MFC_V5PLUS_BITS		(MFC_V5_BIT | MFC_V6_BIT | MFC_V7_BIT | \
+-					MFC_V8_BIT | MFC_V10_BIT | MFC_V12_BIT)
++					MFC_V8_BIT | MFC_V10_BIT | MFC_V12_BIT | \
++					MFC_V13_BIT)
+ #define MFC_V6PLUS_BITS		(MFC_V6_BIT | MFC_V7_BIT | MFC_V8_BIT | \
+-					MFC_V10_BIT | MFC_V12_BIT)
++					MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
+ #define MFC_V7PLUS_BITS		(MFC_V7_BIT | MFC_V8_BIT | MFC_V10_BIT | \
+-					MFC_V12_BIT)
++					MFC_V12_BIT | MFC_V13_BIT)
+ 
+-#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT)
++#define MFC_V10PLUS_BITS	(MFC_V10_BIT | MFC_V12_BIT | MFC_V13_BIT)
+ 
+ #endif /* S5P_MFC_COMMON_H_ */
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_ctrl.c	2026-12-25 14:30:55.372015565 +0100
+@@ -42,9 +42,9 @@
+ }
+ 
+ /* Load firmware */
+-int s5p_mfc_load_firmware(struct s5p_mfc_dev *dev)
++static int __s5p_mfc_load_firmware(struct s5p_mfc_dev *dev, bool quiet)
+ {
+-	struct firmware *fw_blob;
++	const struct firmware *fw_blob;
+ 	int i, err = -EINVAL;
+ 
+ 	/* Firmware has to be present as a separate file or compiled
+@@ -63,8 +63,14 @@
+ 	for (i = MFC_FW_MAX_VERSIONS - 1; i >= 0; i--) {
+ 		if (!dev->variant->fw_name[i])
+ 			continue;
+-		err = request_firmware((const struct firmware **)&fw_blob,
+-				dev->variant->fw_name[i], &dev->plat_dev->dev);
++		if (quiet)
++			err = firmware_request_nowarn(&fw_blob,
++					dev->variant->fw_name[i],
++					&dev->plat_dev->dev);
++		else
++			err = request_firmware(&fw_blob,
++					dev->variant->fw_name[i],
++					&dev->plat_dev->dev);
+ 		if (!err) {
+ 			dev->fw_ver = (enum s5p_mfc_fw_ver) i;
+ 			break;
+@@ -72,7 +78,10 @@
+ 	}
+ 
+ 	if (err != 0) {
+-		mfc_err("Firmware is not present in the /lib/firmware directory nor compiled in kernel\n");
++		if (quiet)
++			mfc_debug(2, "Firmware not available during probe; deferring load\n");
++		else
++			mfc_err("Firmware is not present in the /lib/firmware directory nor compiled in kernel\n");
+ 		return -EINVAL;
+ 	}
+ 	if (fw_blob->size > dev->fw_buf.size) {
+@@ -88,6 +97,16 @@
+ 	return 0;
+ }
+ 
++int s5p_mfc_load_firmware(struct s5p_mfc_dev *dev)
++{
++	return __s5p_mfc_load_firmware(dev, false);
++}
++
++int s5p_mfc_try_load_firmware(struct s5p_mfc_dev *dev)
++{
++	return __s5p_mfc_load_firmware(dev, true);
++}
++
+ /* Release firmware memory */
+ int s5p_mfc_release_firmware(struct s5p_mfc_dev *dev)
+ {
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_ctrl.h	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_ctrl.h	2026-12-25 14:30:55.372291642 +0100
+@@ -14,6 +14,7 @@
+ int s5p_mfc_release_firmware(struct s5p_mfc_dev *dev);
+ int s5p_mfc_alloc_firmware(struct s5p_mfc_dev *dev);
+ int s5p_mfc_load_firmware(struct s5p_mfc_dev *dev);
++int s5p_mfc_try_load_firmware(struct s5p_mfc_dev *dev);
+ 
+ int s5p_mfc_init_hw(struct s5p_mfc_dev *dev);
+ void s5p_mfc_deinit_hw(struct s5p_mfc_dev *dev);
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_dec.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_dec.c	2026-12-25 14:30:55.372833527 +0100
+@@ -61,14 +61,14 @@
+ 		.codec_mode     = S5P_MFC_CODEC_NONE,
+ 		.type           = MFC_FMT_RAW,
+ 		.num_planes     = 3,
+-		.versions       = MFC_V12_BIT,
++		.versions       = MFC_V12_BIT | MFC_V13_BIT,
+ 	},
+ 	{
+ 		.fourcc         = V4L2_PIX_FMT_YVU420M,
+ 		.codec_mode     = S5P_MFC_CODEC_NONE,
+ 		.type           = MFC_FMT_RAW,
+ 		.num_planes     = 3,
+-		.versions       = MFC_V12_BIT
++		.versions       = MFC_V12_BIT | MFC_V13_BIT
+ 	},
+ 	{
+ 		.fourcc		= V4L2_PIX_FMT_H264,
+@@ -394,7 +394,7 @@
+ 		pix_mp->pixelformat = ctx->src_fmt->fourcc;
+ 		pix_mp->num_planes = ctx->src_fmt->num_planes;
+ 	} else {
+-		mfc_err("Format could not be read\n");
++		mfc_debug(2, "Format could not be read\n");
+ 		mfc_debug(2, "%s-- with error\n", __func__);
+ 		return -EINVAL;
+ 	}
+@@ -403,6 +403,29 @@
+ }
+ 
+ /* Try format */
++static unsigned int s5p_mfc_dec_clamp_cpb_size(struct s5p_mfc_dev *dev,
++						 unsigned int sizeimage)
++{
++	const struct s5p_mfc_buf_size *buf_size = dev->variant->buf_size;
++	unsigned int min_size;
++
++	/*
++	 * Legacy DEF_CPB_SIZE (256 KiB) truncates 2K/4K keyframes when apps
++	 * leave sizeimage == 0 or pass a 256 KiB default (e.g. GStreamer
++	 * v4l2videodec); clamp MFCv12+ to [min(MAX_CPB_SIZE, buf_size->cpb), buf_size->cpb].
++	 */
++	if (IS_MFCV12(dev)) {
++		min_size = min_t(unsigned int, MAX_CPB_SIZE, buf_size->cpb);
++		return clamp_t(unsigned int, sizeimage, min_size,
++			       buf_size->cpb);
++	}
++
++	if (sizeimage == 0)
++		return DEF_CPB_SIZE;
++
++	return min_t(unsigned int, sizeimage, buf_size->cpb);
++}
++
+ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
+ 	struct s5p_mfc_dev *dev = video_drvdata(file);
+@@ -410,29 +433,36 @@
+ 
+ 	mfc_debug(2, "Type is %d\n", f->type);
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
++		struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
++
+ 		fmt = find_format(f, MFC_FMT_DEC);
+ 		if (!fmt) {
+-			mfc_err("Unsupported format for source.\n");
++			mfc_debug(2, "Unsupported format for source.\n");
+ 			return -EINVAL;
+ 		}
+ 		if (fmt->codec_mode == S5P_FIMV_CODEC_NONE) {
+-			mfc_err("Unknown codec\n");
++			mfc_debug(2, "Unknown codec\n");
+ 			return -EINVAL;
+ 		}
+ 		if ((dev->variant->version_bit & fmt->versions) == 0) {
+-			mfc_err("Unsupported format by this MFC version.\n");
++			mfc_debug(2, "Unsupported format by this MFC version.\n");
+ 			return -EINVAL;
+ 		}
++		pix_mp->field = V4L2_FIELD_NONE;
++		pix_mp->plane_fmt[0].sizeimage =
++			s5p_mfc_dec_clamp_cpb_size(dev,
++						   pix_mp->plane_fmt[0].sizeimage);
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		fmt = find_format(f, MFC_FMT_RAW);
+ 		if (!fmt) {
+-			mfc_err("Unsupported format for destination.\n");
++			mfc_debug(2, "Unsupported format for destination.\n");
+ 			return -EINVAL;
+ 		}
+ 		if ((dev->variant->version_bit & fmt->versions) == 0) {
+-			mfc_err("Unsupported format by this MFC version.\n");
++			mfc_debug(2, "Unsupported format by this MFC version.\n");
+ 			return -EINVAL;
+ 		}
++		f->fmt.pix_mp.field = V4L2_FIELD_NONE;
+ 	}
+ 
+ 	return 0;
+@@ -445,7 +475,6 @@
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 	int ret = 0;
+ 	struct v4l2_pix_format_mplane *pix_mp;
+-	const struct s5p_mfc_buf_size *buf_size = dev->variant->buf_size;
+ 
+ 	mfc_debug_enter();
+ 	ret = vidioc_try_fmt(file, priv, f);
+@@ -469,13 +498,10 @@
+ 		mfc_debug(2, "The codec number is: %d\n", ctx->codec_mode);
+ 		pix_mp->height = 0;
+ 		pix_mp->width = 0;
+-		if (pix_mp->plane_fmt[0].sizeimage == 0)
+-			pix_mp->plane_fmt[0].sizeimage = ctx->dec_src_buf_size =
+-								DEF_CPB_SIZE;
+-		else if (pix_mp->plane_fmt[0].sizeimage > buf_size->cpb)
+-			ctx->dec_src_buf_size = buf_size->cpb;
+-		else
+-			ctx->dec_src_buf_size = pix_mp->plane_fmt[0].sizeimage;
++		ctx->dec_src_buf_size =
++			s5p_mfc_dec_clamp_cpb_size(dev,
++						   pix_mp->plane_fmt[0].sizeimage);
++		pix_mp->plane_fmt[0].sizeimage = ctx->dec_src_buf_size;
+ 		pix_mp->plane_fmt[0].bytesperline = 0;
+ 		ctx->state = MFCINST_INIT;
+ 		ret = 0;
+@@ -763,7 +789,6 @@
+ static int s5p_mfc_dec_g_v_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct s5p_mfc_ctx *ctx = ctrl_to_ctx(ctrl);
+-	struct s5p_mfc_dev *dev = ctx->dev;
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
+@@ -773,7 +798,7 @@
+ 			break;
+ 		} else if (ctx->state != MFCINST_INIT &&
+ 				ctx->state != MFCINST_RES_CHANGE_END) {
+-			v4l2_err(&dev->v4l2_dev, "Decoding not initialised\n");
++			mfc_debug(2, "Decoding not initialised\n");
+ 			return -EINVAL;
+ 		}
+ 		/* Should wait for the header to be parsed */
+@@ -783,7 +808,7 @@
+ 		    ctx->state < MFCINST_ABORT) {
+ 			ctrl->val = ctx->pb_count;
+ 		} else {
+-			v4l2_err(&dev->v4l2_dev, "Decoding not initialised\n");
++			mfc_debug(2, "Decoding not initialised\n");
+ 			return -EINVAL;
+ 		}
+ 		break;
+@@ -813,7 +838,7 @@
+ 	    ctx->state != MFCINST_RUNNING &&
+ 	    ctx->state != MFCINST_FINISHING &&
+ 	    ctx->state != MFCINST_FINISHED) {
+-		mfc_err("Can not get compose information\n");
++		mfc_debug(2, "Can not get compose information\n");
+ 		return -EINVAL;
+ 	}
+ 	if (ctx->src_fmt->fourcc == V4L2_PIX_FMT_H264) {
+@@ -871,14 +896,14 @@
+ 
+ 		spin_lock_irqsave(&dev->irqlock, flags);
+ 		if (list_empty(&ctx->src_queue)) {
+-			mfc_err("EOS: empty src queue, entering finishing state");
++			mfc_debug(2, "EOS: empty src queue, entering finishing state\n");
+ 			ctx->state = MFCINST_FINISHING;
+ 			if (s5p_mfc_ctx_ready(ctx))
+ 				set_work_bit_irqsave(ctx);
+ 			spin_unlock_irqrestore(&dev->irqlock, flags);
+ 			s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
+ 		} else {
+-			mfc_err("EOS: marking last buffer of stream");
++			mfc_debug(2, "EOS: marking last buffer of stream\n");
+ 			buf = list_entry(ctx->src_queue.prev,
+ 						struct s5p_mfc_buf, list);
+ 			if (buf->flags & MFC_BUF_FLAG_USED)
+@@ -1070,11 +1095,16 @@
+ {
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
++	unsigned long flags;
+ 
+ 	v4l2_ctrl_handler_setup(&ctx->ctrl_handler);
++	spin_lock_irqsave(&dev->irqlock, flags);
++	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
++		ctx->eos_pending = false;
+ 	if (ctx->state == MFCINST_FINISHING ||
+ 		ctx->state == MFCINST_FINISHED)
+ 		ctx->state = MFCINST_RUNNING;
++	spin_unlock_irqrestore(&dev->irqlock, flags);
+ 	/* If context is ready then dev = work->data;schedule it to run */
+ 	if (s5p_mfc_ctx_ready(ctx))
+ 		set_work_bit_irqsave(ctx);
+@@ -1087,42 +1117,36 @@
+ 	unsigned long flags;
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+-	int aborted = 0;
++	bool aborted = false;
++
++	s5p_mfc_quiesce_ctx(ctx, &aborted);
+ 
+ 	spin_lock_irqsave(&dev->irqlock, flags);
+-	if ((ctx->state == MFCINST_FINISHING ||
+-		ctx->state ==  MFCINST_RUNNING) &&
+-		dev->curr_ctx == ctx->num && dev->hw_lock) {
+-		ctx->state = MFCINST_ABORT;
+-		spin_unlock_irqrestore(&dev->irqlock, flags);
+-		s5p_mfc_wait_for_done_ctx(ctx,
+-					S5P_MFC_R2H_CMD_FRAME_DONE_RET, 0);
+-		aborted = 1;
+-		spin_lock_irqsave(&dev->irqlock, flags);
+-	}
++	if (aborted && ctx->state == MFCINST_ABORT)
++		ctx->state = MFCINST_RUNNING;
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		ctx->eos_pending = false;
+ 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
+ 		INIT_LIST_HEAD(&ctx->dst_queue);
+ 		ctx->dst_queue_cnt = 0;
+ 		ctx->dpb_flush_flag = 1;
+ 		ctx->dec_dst_flag = 0;
+-		if (IS_MFCV6_PLUS(dev) && (ctx->state == MFCINST_RUNNING)) {
++		if (IS_MFCV6_PLUS(dev) && ctx->state == MFCINST_RUNNING) {
+ 			ctx->state = MFCINST_FLUSH;
+-			set_work_bit_irqsave(ctx);
+-			s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
++			set_work_bit(ctx);
+ 			spin_unlock_irqrestore(&dev->irqlock, flags);
++			s5p_mfc_hw_call(dev->mfc_ops, try_run, dev);
+ 			if (s5p_mfc_wait_for_done_ctx(ctx,
+ 				S5P_MFC_R2H_CMD_DPB_FLUSH_RET, 0))
+ 				mfc_err("Err flushing buffers\n");
+-			spin_lock_irqsave(&dev->irqlock, flags);
++			s5p_mfc_quiesce_ctx(ctx, NULL);
++			return;
+ 		}
+ 	} else if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		s5p_mfc_cleanup_queue(&ctx->src_queue, &ctx->vq_src);
+ 		INIT_LIST_HEAD(&ctx->src_queue);
+ 		ctx->src_queue_cnt = 0;
+ 	}
+-	if (aborted)
+-		ctx->state = MFCINST_RUNNING;
+ 	spin_unlock_irqrestore(&dev->irqlock, flags);
+ }
+ 
+@@ -1147,6 +1171,19 @@
+ 		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+ 		/* Mark destination as available for use by MFC */
+ 		spin_lock_irqsave(&dev->irqlock, flags);
++		if ((ctx->state == MFCINST_FINISHED ||
++		     ctx->state == MFCINST_RES_CHANGE_END) &&
++		    ctx->eos_pending && vb2_is_streaming(vq)) {
++			ctx->eos_pending = false;
++			mfc_buf->b->sequence = ++ctx->sequence;
++			mfc_buf->b->field = V4L2_FIELD_NONE;
++			mfc_buf->b->flags |= V4L2_BUF_FLAG_LAST;
++			vb2_set_plane_payload(vb, 0, 0);
++			vb2_set_plane_payload(vb, 1, 0);
++			vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
++			spin_unlock_irqrestore(&dev->irqlock, flags);
++			return;
++		}
+ 		set_bit(vb->index, &ctx->dec_dst_flag);
+ 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
+ 		ctx->dst_queue_cnt++;
+@@ -1250,6 +1287,7 @@
+ 	else
+ 		f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_NV12MT;
+ 	ctx->dst_fmt = find_format(&f, MFC_FMT_RAW);
++	ctx->dec_src_buf_size = s5p_mfc_dec_clamp_cpb_size(ctx->dev, 0);
+ 	mfc_debug(2, "Default src_fmt is %p, dest_fmt is %p\n",
+ 			ctx->src_fmt, ctx->dst_fmt);
+ }
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_enc.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_enc.c	2026-12-25 14:30:55.373580296 +0100
+@@ -64,14 +64,14 @@
+ 		.codec_mode     = S5P_MFC_CODEC_NONE,
+ 		.type           = MFC_FMT_RAW,
+ 		.num_planes     = 3,
+-		.versions       = MFC_V12_BIT,
++		.versions       = MFC_V12_BIT | MFC_V13_BIT,
+ 	},
+ 	{
+ 		.fourcc         = V4L2_PIX_FMT_YVU420M,
+ 		.codec_mode     = S5P_MFC_CODEC_NONE,
+ 		.type           = MFC_FMT_RAW,
+ 		.num_planes     = 3,
+-		.versions       = MFC_V12_BIT,
++		.versions       = MFC_V12_BIT | MFC_V13_BIT,
+ 	},
+ 	{
+ 		.fourcc		= V4L2_PIX_FMT_H264,
+@@ -1167,15 +1167,25 @@
+ 
+ 	if (p->seq_hdr_mode == V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE) {
+ 		if (!list_empty(&ctx->dst_queue)) {
+-			dst_mb = list_entry(ctx->dst_queue.next,
+-					struct s5p_mfc_buf, list);
+-			list_del(&dst_mb->list);
+-			ctx->dst_queue_cnt--;
+-			vb2_set_plane_payload(&dst_mb->b->vb2_buf, 0,
+-				s5p_mfc_hw_call(dev->mfc_ops, get_enc_strm_size,
+-						dev));
+-			vb2_buffer_done(&dst_mb->b->vb2_buf,
+-					VB2_BUF_STATE_DONE);
++			unsigned int strm_size;
++
++			strm_size = s5p_mfc_hw_call(dev->mfc_ops,
++						    get_enc_strm_size, dev);
++			/*
++			 * VP8 with IVF disabled produces no standalone sequence
++			 * header (strm_size == 0); keep dst_mb queued for frame 0.
++			 */
++			if (strm_size > 0) {
++				dst_mb = list_entry(ctx->dst_queue.next,
++						struct s5p_mfc_buf, list);
++				list_del(&dst_mb->list);
++				ctx->dst_queue_cnt--;
++				dst_mb->b->field = V4L2_FIELD_NONE;
++				vb2_set_plane_payload(&dst_mb->b->vb2_buf, 0,
++						      strm_size);
++				vb2_buffer_done(&dst_mb->b->vb2_buf,
++						VB2_BUF_STATE_DONE);
++			}
+ 		}
+ 	}
+ 
+@@ -1227,15 +1237,55 @@
+ 	return 0;
+ }
+ 
++static bool enc_release_matching_src(struct s5p_mfc_ctx *ctx,
++				     struct list_head *queue,
++				     unsigned int *queue_cnt,
++				     unsigned long enc_y_addr,
++				     unsigned long enc_c_addr,
++				     unsigned long enc_c_1_addr,
++				     u64 *src_ts,
++				     struct v4l2_timecode *src_tc,
++				     u32 *src_tstamp_flags)
++{
++	struct s5p_mfc_buf *mb_entry;
++	unsigned long mb_y_addr, mb_c_addr, mb_c_1_addr;
++	bool three_planes = ctx->src_fmt->fourcc == V4L2_PIX_FMT_YUV420M ||
++			    ctx->src_fmt->fourcc == V4L2_PIX_FMT_YVU420M;
++
++	list_for_each_entry(mb_entry, queue, list) {
++		mb_y_addr = vb2_dma_contig_plane_dma_addr(&mb_entry->b->vb2_buf, 0);
++		mb_c_addr = vb2_dma_contig_plane_dma_addr(&mb_entry->b->vb2_buf, 1);
++		mb_c_1_addr = three_planes ?
++			vb2_dma_contig_plane_dma_addr(&mb_entry->b->vb2_buf, 2) : 0;
++
++		if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr &&
++		    enc_c_1_addr == mb_c_1_addr) {
++			*src_ts = mb_entry->b->vb2_buf.timestamp;
++			*src_tc = mb_entry->b->timecode;
++			*src_tstamp_flags = mb_entry->b->flags &
++					    V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
++			list_del(&mb_entry->list);
++			(*queue_cnt)--;
++			vb2_buffer_done(&mb_entry->b->vb2_buf,
++					VB2_BUF_STATE_DONE);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int enc_post_frame_start(struct s5p_mfc_ctx *ctx)
+ {
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+ 	struct s5p_mfc_buf *mb_entry;
+ 	unsigned long enc_y_addr = 0, enc_c_addr = 0, enc_c_1_addr = 0;
+-	unsigned long mb_y_addr, mb_c_addr, mb_c_1_addr;
+ 	int slice_type;
+ 	unsigned int strm_size;
+ 	bool src_ready;
++	bool has_src_ts = false;
++	u64 src_ts = 0;
++	struct v4l2_timecode src_tc = { 0 };
++	u32 src_tstamp_flags = 0;
+ 
+ 	slice_type = s5p_mfc_hw_call(dev->mfc_ops, get_enc_slice_type, dev);
+ 	strm_size = s5p_mfc_hw_call(dev->mfc_ops, get_enc_strm_size, dev);
+@@ -1246,49 +1296,15 @@
+ 	if (slice_type >= 0) {
+ 		s5p_mfc_hw_call(dev->mfc_ops, get_enc_frame_buffer, ctx,
+ 				&enc_y_addr, &enc_c_addr, &enc_c_1_addr);
+-		list_for_each_entry(mb_entry, &ctx->src_queue, list) {
+-			mb_y_addr = vb2_dma_contig_plane_dma_addr(
+-					&mb_entry->b->vb2_buf, 0);
+-			mb_c_addr = vb2_dma_contig_plane_dma_addr(
+-					&mb_entry->b->vb2_buf, 1);
+-			if (ctx->src_fmt->fourcc ==
+-					V4L2_PIX_FMT_YUV420M ||
+-					ctx->src_fmt->fourcc ==
+-					V4L2_PIX_FMT_YVU420M)
+-				mb_c_1_addr = vb2_dma_contig_plane_dma_addr
+-					(&mb_entry->b->vb2_buf, 2);
+-			else
+-				mb_c_1_addr = 0;
+-			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
+-					== mb_c_1_addr) {
+-				list_del(&mb_entry->list);
+-				ctx->src_queue_cnt--;
+-				vb2_buffer_done(&mb_entry->b->vb2_buf,
+-						VB2_BUF_STATE_DONE);
+-				break;
+-			}
+-		}
+-		list_for_each_entry(mb_entry, &ctx->ref_queue, list) {
+-			mb_y_addr = vb2_dma_contig_plane_dma_addr(
+-					&mb_entry->b->vb2_buf, 0);
+-			mb_c_addr = vb2_dma_contig_plane_dma_addr(
+-					&mb_entry->b->vb2_buf, 1);
+-			if (ctx->src_fmt->fourcc ==
+-					V4L2_PIX_FMT_YUV420M ||
+-					ctx->src_fmt->fourcc == V4L2_PIX_FMT_YVU420M)
+-				mb_c_1_addr = vb2_dma_contig_plane_dma_addr(&
+-						mb_entry->b->vb2_buf, 2);
+-			else
+-				mb_c_1_addr = 0;
+-			if (enc_y_addr == mb_y_addr && enc_c_addr == mb_c_addr && enc_c_1_addr
+-					== mb_c_1_addr) {
+-				list_del(&mb_entry->list);
+-				ctx->ref_queue_cnt--;
+-				vb2_buffer_done(&mb_entry->b->vb2_buf,
+-						VB2_BUF_STATE_DONE);
+-				break;
+-			}
+-		}
++		has_src_ts = enc_release_matching_src(ctx, &ctx->src_queue,
++				&ctx->src_queue_cnt, enc_y_addr, enc_c_addr,
++				enc_c_1_addr, &src_ts, &src_tc,
++				&src_tstamp_flags);
++		if (!has_src_ts)
++			has_src_ts = enc_release_matching_src(ctx,
++					&ctx->ref_queue, &ctx->ref_queue_cnt,
++					enc_y_addr, enc_c_addr, enc_c_1_addr,
++					&src_ts, &src_tc, &src_tstamp_flags);
+ 	}
+ 	if (ctx->src_queue_cnt > 0 && (ctx->state == MFCINST_RUNNING ||
+ 				ctx->state == MFCINST_FINISHING)) {
+@@ -1308,6 +1324,13 @@
+ 									list);
+ 		list_del(&mb_entry->list);
+ 		ctx->dst_queue_cnt--;
++		mb_entry->b->field = V4L2_FIELD_NONE;
++		if (has_src_ts) {
++			mb_entry->b->vb2_buf.timestamp = src_ts;
++			mb_entry->b->timecode = src_tc;
++			mb_entry->b->flags &= ~V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
++			mb_entry->b->flags |= src_tstamp_flags;
++		}
+ 		switch (slice_type) {
+ 		case S5P_FIMV_ENC_SI_SLICE_TYPE_I:
+ 			mb_entry->b->flags |= V4L2_BUF_FLAG_KEYFRAME;
+@@ -1428,35 +1451,59 @@
+ 	return 0;
+ }
+ 
++static u32 s5p_mfc_enc_min_dst_size(const struct s5p_mfc_ctx *ctx,
++				    const struct v4l2_pix_format_mplane *pix_mp)
++{
++	u32 w = pix_mp->width ? pix_mp->width : ctx->img_width;
++	u32 h = pix_mp->height ? pix_mp->height : ctx->img_height;
++	u64 frame_sz;
++
++	if (!w || !h)
++		return SZ_2M;
++
++	frame_sz = ALIGN((u64)w * h * 2, SZ_4K);
++	return clamp_t(u64, frame_sz, SZ_2M, SZ_4M);
++}
++
+ static int vidioc_try_fmt(struct file *file, void *priv, struct v4l2_format *f)
+ {
++	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 	struct s5p_mfc_dev *dev = video_drvdata(file);
+ 	const struct s5p_mfc_fmt *fmt;
+ 	struct v4l2_pix_format_mplane *pix_fmt_mp = &f->fmt.pix_mp;
++	u32 min_sz;
+ 
+ 	if (f->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		fmt = find_format(f, MFC_FMT_ENC);
+ 		if (!fmt) {
+-			mfc_err("failed to try output format\n");
++			mfc_debug(2, "failed to try capture format\n");
+ 			return -EINVAL;
+ 		}
+ 		if ((dev->variant->version_bit & fmt->versions) == 0) {
+-			mfc_err("Unsupported format by this MFC version.\n");
++			mfc_debug(2, "Unsupported format by this MFC version.\n");
+ 			return -EINVAL;
+ 		}
+ 
++		pix_fmt_mp->field = V4L2_FIELD_NONE;
++		pix_fmt_mp->num_planes = fmt->num_planes;
++		min_sz = s5p_mfc_enc_min_dst_size(ctx, pix_fmt_mp);
++		pix_fmt_mp->plane_fmt[0].sizeimage =
++			clamp_t(u32, ALIGN(pix_fmt_mp->plane_fmt[0].sizeimage, SZ_4K),
++				min_sz, SZ_16M);
+ 		pix_fmt_mp->plane_fmt[0].bytesperline =
+ 			pix_fmt_mp->plane_fmt[0].sizeimage;
+ 	} else if (f->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+ 		fmt = find_format(f, MFC_FMT_RAW);
+ 		if (!fmt) {
+-			mfc_err("failed to try output format\n");
++			mfc_debug(2, "failed to try output format\n");
+ 			return -EINVAL;
+ 		}
+ 		if ((dev->variant->version_bit & fmt->versions) == 0) {
+-			mfc_err("Unsupported format by this MFC version.\n");
++			mfc_debug(2, "Unsupported format by this MFC version.\n");
+ 			return -EINVAL;
+ 		}
++		pix_fmt_mp->field = V4L2_FIELD_NONE;
++		pix_fmt_mp->num_planes = fmt->num_planes;
+ 		if (IS_MFCV12(dev))
+ 			v4l_bound_align_image(&pix_fmt_mp->width, 8, 3840, 1, &pix_fmt_mp
+ 					->height, 4, 2160, 1, 0);
+@@ -1518,6 +1565,9 @@
+ 
+ 		ctx->src_bufs_cnt = 0;
+ 		ctx->output_state = QUEUE_FREE;
++		if (ctx->capture_state == QUEUE_FREE)
++			ctx->enc_dst_buf_size = max_t(size_t, ctx->enc_dst_buf_size,
++						      s5p_mfc_enc_min_dst_size(ctx, pix_fmt_mp));
+ 	} else {
+ 		mfc_err("invalid buf type\n");
+ 		ret = -EINVAL;
+@@ -1555,7 +1605,7 @@
+ 		}
+ 		ret = vb2_reqbufs(&ctx->vq_dst, reqbufs);
+ 		if (ret != 0) {
+-			mfc_err("error in vb2_reqbufs() for E(D)\n");
++			mfc_debug(2, "error in vb2_reqbufs() for E(D)\n");
+ 			return ret;
+ 		}
+ 		ctx->capture_state = QUEUE_BUFS_REQUESTED;
+@@ -2249,7 +2299,6 @@
+ static int s5p_mfc_enc_g_v_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct s5p_mfc_ctx *ctx = ctrl_to_ctx(ctrl);
+-	struct s5p_mfc_dev *dev = ctx->dev;
+ 
+ 	switch (ctrl->id) {
+ 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
+@@ -2258,7 +2307,7 @@
+ 			ctrl->val = ctx->pb_count;
+ 			break;
+ 		} else if (ctx->state != MFCINST_INIT) {
+-			v4l2_err(&dev->v4l2_dev, "Encoding not initialised\n");
++			mfc_debug(2, "Encoding not initialised\n");
+ 			return -EINVAL;
+ 		}
+ 		/* Should wait for the header to be produced */
+@@ -2268,7 +2317,7 @@
+ 		    ctx->state < MFCINST_ABORT) {
+ 			ctrl->val = ctx->pb_count;
+ 		} else {
+-			v4l2_err(&dev->v4l2_dev, "Encoding not initialised\n");
++			mfc_debug(2, "Encoding not initialised\n");
+ 			return -EINVAL;
+ 		}
+ 		break;
+@@ -2292,7 +2341,7 @@
+ 		ctx->enc_params.rc_framerate_denom =
+ 					a->parm.output.timeperframe.numerator;
+ 	} else {
+-		mfc_err("Setting FPS is only possible for the output queue\n");
++		mfc_debug(2, "Setting FPS is only possible for the output queue\n");
+ 		return -EINVAL;
+ 	}
+ 	return 0;
+@@ -2303,13 +2352,14 @@
+ {
+ 	struct s5p_mfc_ctx *ctx = file_to_ctx(file);
+ 
+-	if (a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
++	if (a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ||
++	    a->type == V4L2_BUF_TYPE_VIDEO_OUTPUT) {
+ 		a->parm.output.timeperframe.denominator =
+ 					ctx->enc_params.rc_framerate_num;
+ 		a->parm.output.timeperframe.numerator =
+ 					ctx->enc_params.rc_framerate_denom;
+ 	} else {
+-		mfc_err("Setting FPS is only possible for the output queue\n");
++		mfc_debug(2, "Getting FPS is only possible for the output queue\n");
+ 		return -EINVAL;
+ 	}
+ 	return 0;
+@@ -2423,7 +2473,7 @@
+ 
+ 	if (vq->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		if (ctx->state != MFCINST_GOT_INST) {
+-			mfc_err("invalid state: %d\n", ctx->state);
++			mfc_debug(2, "invalid state: %d\n", ctx->state);
+ 			return -EINVAL;
+ 		}
+ 
+@@ -2559,6 +2609,13 @@
+ {
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
++	unsigned long flags;
++
++	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
++		spin_lock_irqsave(&dev->irqlock, flags);
++		ctx->eos_pending = false;
++		spin_unlock_irqrestore(&dev->irqlock, flags);
++	}
+ 
+ 	if (IS_MFCV6_PLUS(dev) &&
+ 			(q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)) {
+@@ -2591,15 +2648,12 @@
+ 	struct s5p_mfc_ctx *ctx = vb2_get_drv_priv(q);
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+ 
+-	if ((ctx->state == MFCINST_FINISHING ||
+-		ctx->state == MFCINST_RUNNING) &&
+-		dev->curr_ctx == ctx->num && dev->hw_lock) {
+-		ctx->state = MFCINST_ABORT;
+-		s5p_mfc_wait_for_done_ctx(ctx, S5P_MFC_R2H_CMD_FRAME_DONE_RET,
+-					  0);
+-	}
+-	ctx->state = MFCINST_FINISHED;
++	s5p_mfc_quiesce_ctx(ctx, NULL);
++
+ 	spin_lock_irqsave(&dev->irqlock, flags);
++	if (ctx->state != MFCINST_ERROR)
++		ctx->state = MFCINST_FINISHED;
++	ctx->eos_pending = false;
+ 	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+ 		s5p_mfc_cleanup_queue(&ctx->dst_queue, &ctx->vq_dst);
+ 		INIT_LIST_HEAD(&ctx->dst_queue);
+@@ -2632,6 +2686,16 @@
+ 		mfc_buf->flags &= ~MFC_BUF_FLAG_USED;
+ 		/* Mark destination as available for use by MFC */
+ 		spin_lock_irqsave(&dev->irqlock, flags);
++		if (ctx->state == MFCINST_FINISHED && ctx->eos_pending &&
++		    vb2_is_streaming(vq)) {
++			ctx->eos_pending = false;
++			mfc_buf->b->field = V4L2_FIELD_NONE;
++			mfc_buf->b->flags |= V4L2_BUF_FLAG_LAST;
++			vb2_set_plane_payload(vb, 0, 0);
++			vb2_buffer_done(vb, VB2_BUF_STATE_DONE);
++			spin_unlock_irqrestore(&dev->irqlock, flags);
++			return;
++		}
+ 		list_add_tail(&mfc_buf->list, &ctx->dst_queue);
+ 		ctx->dst_queue_cnt++;
+ 		spin_unlock_irqrestore(&dev->irqlock, flags);
+@@ -2754,4 +2818,5 @@
+ 	ctx->src_fmt = find_format(&f, MFC_FMT_RAW);
+ 	f.fmt.pix_mp.pixelformat = DEF_DST_FMT_ENC;
+ 	ctx->dst_fmt = find_format(&f, MFC_FMT_ENC);
++	ctx->enc_dst_buf_size = SZ_2M;
+ }
+--- linux-src/drivers/media/platform/samsung/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-23 10:45:48.000000000 +0100
++++ modules/s5p-mfc/s5p_mfc_opr_v6.c	2026-12-25 14:30:55.376558567 +0100
+@@ -512,7 +512,12 @@
+ 		break;
+ 	}
+ 
+-	if (IS_MFCV8_PLUS(ctx->dev)) {
++	if (IS_MFCV13(ctx->dev)) {
++		/* MFCv13 requires 256-byte linear buffer padding */
++		ctx->luma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V12;
++		ctx->chroma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V12;
++		ctx->chroma_size_1 += S5P_FIMV_D_ALIGN_PLANE_SIZE_V12;
++	} else if (IS_MFCV8_PLUS(ctx->dev)) {
+ 		/* MFCv8 needs additional 64 bytes for luma,chroma dpb*/
+ 		ctx->luma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+ 		ctx->chroma_size += S5P_FIMV_D_ALIGN_PLANE_SIZE_V8;
+@@ -589,14 +594,24 @@
+ 	struct s5p_mfc_dev *dev = ctx->dev;
+ 	const struct s5p_mfc_regs *mfc_regs = dev->mfc_regs;
+ 	const struct s5p_mfc_buf_size *buf_size = dev->variant->buf_size;
++	/*
++	 * Ensure DEC_CPB_BUFFER_SIZE reflects the mapped VB2 plane size
++	 * (ctx->dec_src_buf_size) rather than the variant ceiling so the MFC
++	 * parser cannot read past the IOVA allocation on smaller/truncated buffers.
++	 */
++	unsigned int cpb_size;
+ 
+ 	mfc_debug_enter();
++	cpb_size = ctx->dec_src_buf_size ?
++		min_t(unsigned int, ctx->dec_src_buf_size, buf_size->cpb) :
++		buf_size->cpb;
+ 	mfc_debug(2, "inst_no: %d, buf_addr: 0x%08x,\n"
+-		"buf_size: 0x%08x (%d)\n",
+-		ctx->inst_no, buf_addr, strm_size, strm_size);
++		"strm_size: 0x%08x (%d), cpb_size: 0x%08x (%u)\n",
++		ctx->inst_no, buf_addr, strm_size, strm_size,
++		cpb_size, cpb_size);
+ 	writel(strm_size, mfc_regs->d_stream_data_size);
+ 	writel(buf_addr, mfc_regs->d_cpb_buffer_addr);
+-	writel(buf_size->cpb, mfc_regs->d_cpb_buffer_size);
++	writel(cpb_size, mfc_regs->d_cpb_buffer_size);
+ 	writel(start_num_byte, mfc_regs->d_cpb_buffer_offset);
+ 
+ 	mfc_debug_leave();
+@@ -1584,6 +1599,8 @@
+ 	}
+ 	reg |= (val & 0xF) << 3;
+ 	reg |= (p_vp8->num_ref & 0x2);
++	/* V4L2_PIX_FMT_VP8 carries raw frames without 12-byte IVF headers. */
++	reg |= S5P_FIMV_E_VP8_OPT_IVF_HEADER_DISABLE_V7;
+ 	writel(reg, mfc_regs->e_vp8_options);
+ 
+ 	mfc_debug_leave();

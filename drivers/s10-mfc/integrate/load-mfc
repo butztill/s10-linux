@@ -1,0 +1,51 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Loads the video codec (MFC) driver at boot. Started by s10-mfc.service, which gives
+# up after 90 s; nothing in the boot waits for more than that.
+set -u
+LIB=/usr/local/lib/s10-mfc-default
+VB2=/home/user/s10-camera-v4l2-test/mods-$(uname -r)
+MARK=/var/lib/s10-mfc/loading
+
+loaded() { grep -q "^$1 " /proc/modules; }
+video() { grep -lx "s5p-mfc-enc" /sys/class/video4linux/video*/name 2>/dev/null; }
+
+if [ -n "$(video)" ]; then echo "driver is already loaded"; exit 0; fi
+
+# If the phone went down while loading, do not try again: that would be a boot loop.
+if [ -e $MARK ]; then
+	echo "the last attempt never finished; not loading. To try again: rm $MARK"
+	exit 1
+fi
+
+# The camera service loads the videobuf2 modules. Let it go first, but not for ever.
+n=0
+while [ $n -lt 40 ]; do
+	s=$(systemctl show -p ActiveState -p Job s10-camera.service)
+	case $s in *ActiveState=activating*|*Job=[1-9]*) ;; *) break ;; esac
+	sleep 1
+	n=$((n + 1))
+done
+for m in common memops v4l2 dma-contig; do
+	loaded "videobuf2_$(echo $m | tr - _)" && continue
+	insmod "$VB2/videobuf2-$m.ko" || { echo "videobuf2-$m did not load"; exit 1; }
+done
+
+mkdir -p /var/lib/s10-mfc
+: > $MARK
+sync
+rc=1
+# The same steps, in the same order, as in the tests (mfc-test.sh power and load).
+if ! loaded s10_mfc_power; then
+	insmod $LIB/s10-mfc-power.ko populate=0 && rmmod s10_mfc_power && insmod $LIB/s10-mfc-power.ko
+fi
+if loaded s10_mfc_power && { loaded s5p_mfc || insmod $LIB/s5p-mfc.ko; }; then
+	n=0
+	while [ -z "$(video)" ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
+	[ -z "$(video)" ] || rc=0
+fi
+udevadm settle -t 5
+rm -f $MARK
+sync
+[ $rc = 0 ] && echo "encoder is $(basename "$(dirname "$(video)")")" || echo "driver did not come up"
+exit $rc

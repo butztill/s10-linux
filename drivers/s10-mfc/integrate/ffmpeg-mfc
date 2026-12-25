@@ -1,0 +1,223 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# ffmpeg for Immich on the Galaxy S10: H.264 encoding on the video codec (MFC).
+#
+# Mounted into the Immich container as /usr/local/bin/ffmpeg. It rewrites only the
+# plain "libx264 to an .mp4 file" command of Immich's video conversion job. Decoding,
+# scaling and tone mapping stay in software. Every other call (thumbnails, live
+# streaming, two-pass, HEVC targets, options not listed below) runs unchanged, and so
+# does the original command if the hardware run fails, hangs or gives a bad file.
+#
+#   S10_MFC=0            switch the hardware path off
+#   S10_MFC_BPP=160      bitrate, in 1/1000 bit per pixel at up to 30 pictures/s
+set -u
+REAL=/usr/lib/jellyfin-ffmpeg/ffmpeg
+PROBE=/usr/lib/jellyfin-ffmpeg/ffprobe
+[ -x $REAL ] || REAL=/usr/bin/ffmpeg PROBE=/usr/bin/ffprobe
+STATE=${S10_MFC_STATE:-/cache/s10-mfc}
+
+orig() { exec "$REAL" "$@"; }
+
+# Fast way out for everything that is not an x264 job.
+case " $* " in *" -c:v libx264 "*) ;; *) orig "$@" ;; esac
+[ "${S10_MFC:-1}" != 0 ] || orig "$@"
+
+note() {	# to Immich's error text and to the container log
+	echo "[ffmpeg-mfc] $*" >&2
+	{ echo "[ffmpeg-mfc] $*" > /proc/1/fd/2; } 2>/dev/null || :
+}
+soft() { note "$name: software, $1"; shift; exec "$REAL" "$@"; }
+
+# --- 1. Understand the command. Anything unknown: leave it alone.
+name='?' in='' out='' vf='' map='' gop='' maxrate='' copy=()
+args=("$@")
+n=${#args[@]}
+out=${args[n-1]}
+name=${out##*/}
+case $out in -*|*:*) orig "$@" ;; *.mp4) ;; *) orig "$@" ;; esac
+i=0
+while [ $i -lt $((n - 1)) ]; do
+	a=${args[i]}
+	v=${args[i+1]}
+	case $a in
+	-y) i=$((i + 1)); continue ;;
+	-i) [ -z "$in" ] || soft "two inputs" "$@"; in=$v ;;
+	-c:v) ;;
+	-map) case $v in 0:*) ;; *) soft "option $a $v" "$@" ;; esac
+	      [ -n "$map" ] || map=${v#0:}	# Immich maps the video first
+	      copy+=("$a" "$v") ;;
+	-vf) vf=$v ;;
+	-g) gop=$v ;;
+	-maxrate) maxrate=$v ;;
+	# x264 settings without a counterpart
+	-preset|-crf|-q:v|-bufsize|-bf|-refs|-keyint_min|-sc_threshold:v|-threads|-x264-params) ;;
+	-movflags) [ "$v" = faststart ] || soft "option $a $v" "$@" ;;
+	-c:a|-map_metadata|-ac|-fps_mode|-enc_time_base:v|-v) copy+=("$a" "$v") ;;
+	*) soft "option $a" "$@" ;;
+	esac
+	i=$((i + 2))
+done
+[ -n "$in" ] && [ -f "$in" ] && [ -n "$map" ] || soft "input not understood" "$@"
+
+# --- 2. Is there an encoder, and has it behaved?
+dev=''
+for d in /dev/video*; do [ -c "$d" ] && dev=$d && break; done
+[ -n "$dev" ] || soft "no encoder device" "$@"
+boot=$(cat /proc/sys/kernel/random/boot_id)
+mkdir -p "$STATE" 2>/dev/null
+# A run marked in an earlier boot and never finished: the phone may have reset in it.
+stale=0
+for f in "$STATE"/run.*; do
+	[ -e "$f" ] || continue
+	case $f in *"/run.$boot."*) ;; *) stale=$((stale + 1)) ;; esac
+done
+[ $stale -lt 2 ] || soft "phone went down in $stale hardware runs; delete cache/s10-mfc/run.* to retry" "$@"
+
+# --- 3. Size, rate and colours.
+w=0 h=0 rot=0 rate=0/1 rmax=0/1 sbr=0 pix='' cs='' ct='' cp='' dur=''
+while IFS='=' read -r k val; do
+	case $k in
+	width) w=$val ;; height) h=$val ;; rotation) rot=$val ;; avg_frame_rate) rate=$val ;; r_frame_rate) rmax=$val ;;
+	bit_rate) sbr=$val ;; pix_fmt) pix=$val ;; color_space) cs=$val ;;
+	color_transfer) ct=$val ;; color_primaries) cp=$val ;; duration) case $dur in ''|N/A) dur=$val ;; esac ;;
+	esac
+done < <("$PROBE" -v error -select_streams "$map" -show_entries \
+	stream=width,height,avg_frame_rate,r_frame_rate,bit_rate,pix_fmt,color_space,color_transfer,color_primaries,duration:stream_side_data=rotation:format=duration \
+	-of default=nw=1 "$in" 2>/dev/null)
+num() { case $1 in ''|*[!0-9]*) return 1 ;; esac; }
+num "$w" && num "$h" && [ "$w" -gt 0 ] && [ "$h" -gt 0 ] || soft "size unknown" "$@"
+num "$sbr" || sbr=0
+case ${rot#-} in 90|270) t=$w; w=$h; h=$t ;; 0|180) ;; *) soft "rotation $rot" "$@" ;; esac
+
+tone=0
+IFS=',' read -ra fl <<< "$vf"
+for f in ${fl[@]+"${fl[@]}"}; do
+	case $f in
+	scale=-2:*) t=${f#scale=-2:}; num "$t" || soft "filter $f" "$@"; w=$(((w * t / h + 1) / 2 * 2)); h=$t ;;
+	scale=*:-2) t=${f#scale=}; t=${t%:-2}; num "$t" || soft "filter $f" "$@"; h=$(((h * t / w + 1) / 2 * 2)); w=$t ;;
+	tonemapx=*:p=bt709:t=bt709:m=bt709:r=pc:*format=yuv420p) tone=1 ;;
+	format=yuv420p) pix=yuv420p ;;
+	*) soft "filter $f" "$@" ;;
+	esac
+done
+# The codec takes 8-bit 4:2:0 only. Immich's filters normally see to that.
+[ $tone = 1 ] || case $pix in yuv420p|yuvj420p) ;; *) soft "pixel format $pix" "$@" ;; esac
+[ $((w % 2)) = 0 ] && [ $((h % 2)) = 0 ] && [ "$w" -ge 128 ] && [ "$h" -ge 128 ] &&
+	[ "$w" -le 3840 ] && [ "$h" -le 2160 ] || soft "output ${w}x$h" "$@"
+
+fn=${rate%/*} fd=${rate#*/}
+num "$fn" && num "$fd" && [ "$fd" -gt 0 ] && [ "$fn" -gt 0 ] || soft "frame rate unknown" "$@"
+fps=$(((fn + fd / 2) / fd))
+[ $fps -ge 1 ] || fps=1
+[ $fps -le 120 ] || soft "$fps pictures/s" "$@"
+# The extra pictures above 30/s are cheap: count them half.
+eff=$fps; [ $fps -le 30 ] || eff=$((30 + (fps - 30) / 2))
+px=$((w * h * eff))
+br=$((px * ${S10_MFC_BPP:-160} / 1000))
+# No point in going far above a source that was small already.
+if [ "$sbr" -gt 0 ] && [ $br -gt $((sbr * 3)) ]; then br=$((sbr * 3)); fi
+if [ -n "$maxrate" ]; then
+	case $maxrate in *[kK]) t=${maxrate%?}; u=1000 ;; *M) t=${maxrate%M}; u=1000000 ;; *) t=$maxrate; u=1 ;; esac
+	num "$t" || soft "maxrate $maxrate" "$@"
+	t=$((t * u * 100 / 145))	# the same distance Immich keeps for two-pass
+	[ "$t" -le 0 ] || [ $br -le "$t" ] || br=$t
+fi
+# Variable frame rate: the encoder shares out the bits by the nominal rate, which
+# leaves too few for the pictures that are really there.
+rn=${rmax%/*} rd=${rmax#*/}
+if num "$rn" && num "$rd" && [ "$rd" -gt 0 ]; then
+	t=$(((rn + rd / 2) / rd))
+	if [ $t -gt $fps ] && [ $t -le 60 ]; then
+		[ $t -le $((fps * 3)) ] || t=$((fps * 3))
+		br=$((br * t / fps)) fps=$t
+	fi
+fi
+num "$gop" && [ "$gop" -gt 0 ] || gop=$((fps * 4))
+
+# H.264 level from size and rate, times 10 (table A-1: blocks per picture, per second)
+mb=$((((w + 15) / 16) * ((h + 15) / 16)))
+level=52
+for l in 30:1620:40500 31:3600:108000 32:5120:216000 40:8192:245760 42:8704:522240 50:22080:589824 51:36864:983040; do
+	IFS=: read -r l a b <<< "$l"
+	if [ $mb -le "$a" ] && [ $((mb * fps)) -le "$b" ]; then level=$l; break; fi
+done
+
+# The encoder writes no colour description, so add what x264 would have written.
+# Exception: ffmpeg gives this encoder limited range (16-235) only and converts
+# full-range pictures, so the flag for full range is always 0.
+col() {
+	case $1 in
+	bt709) echo 1 ;; bt470bg) echo 5 ;; smpte170m) echo 6 ;; bt2020nc|bt2020) echo 9 ;;
+	smpte2084) echo 16 ;; arib-std-b67) echo 18 ;; bt2020-10) echo 14 ;; *) echo 2 ;;
+	esac
+}
+if [ $tone = 1 ]; then
+	p=1 t=1 m=1
+else
+	p=$(col "$cp") t=$(col "$ct") m=$(col "$cs")
+fi
+bsf="h264_metadata=level=$level:video_full_range_flag=0:colour_primaries=$p:transfer_characteristics=$t:matrix_coefficients=$m"
+
+# --- 4. Run it.
+mark=$STATE/run.$boot.$$
+tmp=${out%.mp4}.mfc-tmp.mp4
+: 2>/dev/null > "$mark" && sync "$mark" 2>/dev/null
+SECONDS=0
+"$REAL" -nostdin -i "$in" -y -c:v h264_v4l2m2m "${copy[@]}" -b:v $br -g "$gop" \
+	-bsf:v "$bsf" -vf "${vf:+$vf,}scale=out_range=tv,format=nv21" "$tmp" &
+pid=$!
+trap 'kill -TERM $pid 2>/dev/null; wait $pid; rm -f "$mark" "$tmp"; exit 255' TERM INT HUP
+(	# Neither CPU time nor output for a minute: the encoder hangs.
+	trap 'kill $s 2>/dev/null; exit' TERM
+	last='' idle=0
+	while sleep 5 & s=$!; wait $s; do
+		read -r st 2>/dev/null < /proc/$pid/stat || exit
+		set -- ${st##*) }
+		now="${12} ${13} $(stat -c %s "$tmp" 2>/dev/null)"
+		if [ "$now" = "$last" ]; then idle=$((idle + 5)); else idle=0; last=$now; fi
+		[ $idle -lt 60 ] || { kill -KILL $pid; exit; }
+	done
+) 2>/dev/null &
+dog=$!
+wait $pid
+rc=$?
+kill $dog 2>/dev/null
+trap - TERM INT HUP
+rm -f "$mark"
+
+# --- 5. Believe the result only after looking at it.
+why="exit code $rc"
+if [ $rc = 0 ]; then
+	# The driver sends the stream headers as a picture of their own. They are in the
+	# header of the file by now; without this copy the video would start with an
+	# empty picture. The final file gets its layout (faststart) here as well.
+	"$REAL" -nostdin -v error -i "$tmp" -y -map 0 -c copy -map_metadata -1 \
+		-bsf:v "noise=drop=eq(n\,0)*lt(size\,200)" -movflags faststart "$out"
+	rc=$?
+	why="exit code $rc while copying"
+fi
+rm -f "$tmp"
+if [ $rc = 0 ]; then
+	ow=0 oh=0 frames=0 od='' codec=''
+	while IFS='=' read -r k val; do
+		case $k in codec_name) codec=$val ;; width) ow=$val ;; height) oh=$val ;; nb_frames) frames=$val ;; duration) od=$val ;; esac
+	done < <("$PROBE" -v error -select_streams v:0 -show_entries \
+		stream=codec_name,width,height,nb_frames,duration -of default=nw=1 "$out" 2>/dev/null)
+	ms() { case $1 in *.*) t=${1#*.}000; num "${1%.*}" && echo $((${1%.*} * 1000 + 10#${t:0:3})) ;; *) num "$1" && echo $(($1 * 1000)) ;; esac; }
+	a=$(ms "$dur"); b=$(ms "$od")
+	why=''
+	[ "$codec" = h264 ] && num "$frames" && [ "$frames" -gt 0 ] && [ -n "$b" ] || why="output not readable"
+	# Two pixels of freedom for the rounding of the scaler
+	[ -n "$why" ] || { [ $((ow - w)) -ge -2 ] && [ $((ow - w)) -le 2 ] && [ $((oh - h)) -ge -2 ] && [ $((oh - h)) -le 2 ]; } ||
+		why="output is ${ow}x$oh instead of ${w}x$h"
+	if [ -z "$why" ] && [ -n "$a" ]; then
+		tol=$((a / 50)); [ $tol -ge 1000 ] || tol=1000
+		[ $((a - b)) -le $tol ] || why="output has $b of $a ms"
+	fi
+fi
+if [ -z "$why" ]; then
+	for f in "$STATE"/run.*; do case $f in *"/run.$boot."*) ;; *) rm -f "$f" ;; esac; done
+	note "$name: hardware, ${ow}x$oh, $frames pictures in ${SECONDS} s, $((br / 1000)) kbit/s"
+	exit 0
+fi
+soft "hardware run failed ($why)" "$@"

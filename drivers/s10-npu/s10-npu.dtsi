@@ -1,0 +1,68 @@
+/* SPDX-License-Identifier: GPL-2.0-only
+ *
+ * NPU test nodes. make-dtb.sh appends this to the device tree the phone boots.
+ * Addresses and interrupts: Samsung exynos9820.dts (npu@17800000,
+ * sysmmu@17930000, pd-npu0/1) and npu-config.h (non-EVT0 addresses).
+ * Samsung gives no interrupt type (0); level-high (4) as for the SysMMUs that
+ * already work here.
+ */
+
+/* The built-in driver switches these without the secure monitor call. */
+&{/soc@0/power-domain@15861d00} {
+	status = "disabled";
+};
+
+&{/soc@0/power-domain@15861d80} {
+	status = "disabled";
+};
+
+&{/soc@0} {
+	npu_pd: npu-subsystem@17900000 {
+		compatible = "s10,exynos9820-npu-subsystem";
+		reg = <0x17900000 0x8000>, <0x17910000 0x1000>,		/* CMU, SYSREG NPU0 */
+		      <0x17a00000 0x8000>, <0x17a10000 0x1000>,		/* CMU, SYSREG NPU1 */
+		      <0x15861d00 0x100>;				/* PMU, both */
+		/* DOUT_CMU_NPU0_BUS, GOUT_CMU_NPU0_CPU, DOUT_CMU_NPU1_BUS */
+		clocks = <&{/soc@0/clock-controller@1a240000} 101>,
+			 <&{/soc@0/clock-controller@1a240000} 131>,
+			 <&{/soc@0/clock-controller@1a240000} 102>;
+		clock-names = "npu0_bus", "npu0_cpu", "npu1_bus";
+		samsung,tzpc-addr = <0x17920204 0x17a20204>;
+		#power-domain-cells = <0>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Before the NPU: devices are created in this order. */
+		npu_mmu: sysmmu@17930000 {
+			compatible = "samsung,exynos-sysmmu";
+			reg = <0x17930000 0x9000>;
+			/* SPI 0x1c0 is the secure bank (0x17940000): not ours. */
+			interrupts = <0 0x1bf 4>;
+			clocks = <&{/soc@0/clock-controller@1a240000} 101>;
+			clock-names = "sysmmu";
+			power-domains = <&npu_pd>;
+			#iommu-cells = <0>;
+		};
+
+		npu: npu@19200000 {
+			compatible = "s10,exynos9820-npu";
+			reg = <0x19200000 0x80000>, <0x19300000 0x100000>,
+			      <0x178b0000 0x1000>, <0x15862f00 0x100>;
+			reg-names = "tcu", "idp", "mbox", "pmu-cpu";
+			interrupts = <0 0x1b0 4>, <0 0x1b1 4>;
+			iommus = <&npu_mmu>;
+			power-domains = <&npu_pd>;
+			memory-region = <&npu_iova>;
+		};
+
+		/*
+		 * Not memory: keeps DMA addresses inside Samsung's dma-window
+		 * 0x80000000-0xbfffffff by reserving everything around it.
+		 */
+		npu_iova: npu-iova-limits {
+			iommu-addresses = <&npu 0x0 0x80000000>,
+					  <&npu 0xc0000000 0x40000000>;
+		};
+	};
+};

@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# /etc/systemd/system/s10-mfc.service
+[Unit]
+Description=S10 video codec (MFC) driver
+# Skipped without the MFC device tree, on another kernel, or with s10.mfc=off
+ConditionPathExists=/proc/device-tree/soc@0/mfc-subsystem@15862600
+ConditionKernelVersion=7.3.11-s10-panfrost1
+ConditionKernelCommandLine=!s10.mfc=off
+After=local-fs.target systemd-udevd.service
+# Order only: Immich starts just the same if this fails
+Before=immich.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/s10-mfc-default/load-mfc
+TimeoutStartSec=90
+TimeoutStopSec=10
+
+[Install]
+WantedBy=multi-user.target

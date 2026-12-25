@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Fixed names for the video codec; the numbers depend on the load order.
+SUBSYSTEM=="video4linux", KERNEL=="video*", ATTR{name}=="s5p-mfc-enc", SYMLINK+="video-mfc-enc"
+SUBSYSTEM=="video4linux", KERNEL=="video*", ATTR{name}=="s5p-mfc-dec", SYMLINK+="video-mfc-dec"

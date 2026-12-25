@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=Switch to USB host mode for a dock present at boot
+After=systemd-modules-load.service
+
+[Service]
+ExecStart=/usr/local/sbin/s10-dock-host
+
+[Install]
+WantedBy=multi-user.target

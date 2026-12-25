@@ -131,6 +131,14 @@ enum max77705_ccistat {
 #define MAX77705_OP_FW_AUTOIBUS		0x57
 #define MAX77705_OP_CTRL1_W		0x06
 #define MAX77705_OP_SET_ALTMODE		0x55
+#define MAX77705_OP_SWAP_REQUEST	0x37
+/* SWAP_REQUEST data, stock max77705_usbc.c */
+#define MAX77705_SWAP_DR		0x01
+/* CC role change without PD messages */
+#define MAX77705_SWAP_MANUAL		0x04
+/* attempts to leave the source role before giving up */
+#define MAX77705_SINK_TRIES		2
+#define MAX77705_SINK_DELAY_MS		1000
 
 /* MUIC CTRL1: COMN1SW and COMP2SW both 1, D+/D- routed to the USB PHY */
 #define MAX77705_MUIC_COM_USB		0x09
@@ -213,6 +221,9 @@ struct max77705_usbc {
 	struct delayed_work pd_retry_work;
 	struct delayed_work vbus_work;
 	struct delayed_work recover_work;
+	struct delayed_work sink_work;
+	bool sink_only;		/* connector power-role is "sink" */
+	unsigned int sink_tries;
 
 	/* serializes the mailbox and all port state below */
 	struct mutex lock;
@@ -305,6 +316,9 @@ static bool max77705_usbc_cmd_allowed(struct max77705_usbc *u, u8 op,
 		return len == 1 && data[0] == MAX77705_MUIC_COM_USB;
 	case MAX77705_OP_SET_ALTMODE:
 		return len == 1 && data[0] == MAX77705_ALTMODE_SRC_VDM;
+	case MAX77705_OP_SWAP_REQUEST:
+		return len == 1 && (data[0] == MAX77705_SWAP_DR ||
+				    data[0] == MAX77705_SWAP_MANUAL);
 	case MAX77705_OP_SET_SNKCAP:
 		if (len < 1)
 			return false;
@@ -757,6 +771,7 @@ static void max77705_usbc_update_cc(struct max77705_usbc *u, u8 cc_status0)
 
 	switch (ccstat) {
 	case MAX77705_CC_SINK:
+		u->sink_tries = 0;
 		typec_set_pwr_role(u->port, TYPEC_SINK);
 		typec_set_pwr_opmode(u->port, max77705_usbc_opmode(cc_status0));
 		if (!u->pd_contract)
@@ -778,6 +793,9 @@ static void max77705_usbc_update_cc(struct max77705_usbc *u, u8 cc_status0)
 			max77705_usbc_pd_reset(u);
 		}
 		max77705_usbc_vbus_source(u, 0);
+		if (u->sink_only)
+			mod_delayed_work(u->wq, &u->sink_work,
+					 msecs_to_jiffies(MAX77705_SINK_DELAY_MS));
 		break;
 	case MAX77705_CC_AUDIO:
 	case MAX77705_CC_DEBUG:
@@ -791,6 +809,50 @@ static void max77705_usbc_update_cc(struct max77705_usbc *u, u8 cc_status0)
 
 	power_supply_changed(u->psy);
 }
+
+/* A sink-only port that attached as source asks the CCIC to swap over. */
+static void max77705_usbc_sink_work(struct work_struct *work)
+{
+	struct max77705_usbc *u = container_of(to_delayed_work(work),
+					       struct max77705_usbc, sink_work);
+	u8 mode = MAX77705_SWAP_MANUAL, res;
+
+	mutex_lock(&u->lock);
+	if (!u->halted && u->ccstat == MAX77705_CC_SOURCE &&
+	    u->sink_tries < MAX77705_SINK_TRIES) {
+		u->sink_tries++;
+		dev_info(u->dev, "attached as source, asking to be sink\n");
+		max77705_usbc_cmd(u, MAX77705_OP_SWAP_REQUEST, &mode, 1, &res, 1);
+	}
+	mutex_unlock(&u->lock);
+}
+
+/* Userspace data_role write; the result arrives by interrupt. */
+static int max77705_usbc_dr_set(struct typec_port *port,
+				enum typec_data_role role)
+{
+	struct max77705_usbc *u = typec_get_drvdata(port);
+	u8 mode = MAX77705_SWAP_DR, res;
+	unsigned int status;
+	int ret = -EIO;
+
+	mutex_lock(&u->lock);
+	/* a data role swap is a PD message, so it needs a contract */
+	if (!u->halted && u->pd_contract &&
+	    !regmap_read(u->regmap, MAX77705_PD_STATUS1, &status)) {
+		if (!!(status & MAX77705_PD_DATAROLE_DFP) == (role == TYPEC_HOST))
+			ret = 0;
+		else
+			ret = max77705_usbc_cmd(u, MAX77705_OP_SWAP_REQUEST,
+						&mode, 1, &res, 1);
+	}
+	mutex_unlock(&u->lock);
+	return ret;
+}
+
+static const struct typec_operations max77705_usbc_typec_ops = {
+	.dr_set = max77705_usbc_dr_set,
+};
 
 static void max77705_usbc_update_data_role(struct max77705_usbc *u)
 {
@@ -1482,6 +1544,7 @@ static void max77705_usbc_teardown(void *data)
 	cancel_delayed_work_sync(&u->pd_retry_work);
 	cancel_delayed_work_sync(&u->vbus_work);
 	cancel_delayed_work_sync(&u->recover_work);
+	cancel_delayed_work_sync(&u->sink_work);
 
 	mutex_lock(&u->lock);
 	if (u->ccstat != MAX77705_CC_NONE)
@@ -1514,6 +1577,7 @@ static int max77705_usbc_probe(struct i2c_client *client)
 
 	u->dev = dev;
 	mutex_init(&u->lock);
+	INIT_DELAYED_WORK(&u->sink_work, max77705_usbc_sink_work);
 	spin_lock_init(&u->ev_lock);
 	init_completion(&u->cmd_done);
 	INIT_WORK(&u->work, max77705_usbc_work);
@@ -1609,6 +1673,8 @@ static int max77705_usbc_probe(struct i2c_client *client)
 	cap.revision = USB_TYPEC_REV_1_2;
 	cap.pd_revision = 0x300;
 	cap.driver_data = u;
+	cap.ops = &max77705_usbc_typec_ops;
+	u->sink_only = cap.type == TYPEC_PORT_SNK;
 
 	u->port = typec_register_port(dev, &cap);
 	if (IS_ERR(u->port)) {

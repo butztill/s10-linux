@@ -1,6 +1,15 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 
-# Experimental source preview: 2026-11-03, revision 2
+# Experimental source preview: 2026-12-25
+
+- Port to Linux 7.3.11 (patch and config under `kernel/`), with reservations for
+  two debug-snapshot memory regions that otherwise caused crashes.
+- USB 3 PHY, USB hub fix, USB host scripts and MFC video codec bring-up.
+- NPU Cortex-M7 test module and C environment.
+
+The new code was tried on one phone in short tests only.
+
+# Source preview: 2026-11-03, revision 2
 
 Status: local review candidate. This is source for the Exynos SM-G973F port,
 with English documentation, component licenses and recorded upstream inputs.

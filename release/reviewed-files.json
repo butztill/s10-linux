@@ -101,6 +101,36 @@
         }
       ],
       "evidence": "The original captured baseline was compared property-by-property with a fresh DTS compilation from chiffathefox/u-boot at dec4927b4ad5b789b0854050096fc80250627de7: all 311 source nodes match, with only a runtime /memory node and the serial-number/u-boot,version boot properties added in the capture. No baseline nodes were removed. The existing project history records the local GPLv2 bring-up transformations from this capture. Original upstream 2025/2026 chiffathefox notices are restored; GPL version 2 is selected, consistent with the GPL-only included TMU source. Device serial and stale boot pointers are absent from the publication inputs. Adding the notice was verified to leave each compiled DTB byte-identical. This review does not approve the old raw capture or Git history for publication. See docs/public/PROVENANCE.md."
+    },
+    {
+      "path": "dts/s10-production-7.3.11.dts",
+      "sha256": "506223f48e14e67d0d6c2e1d0aea677522009ddcc18673a42e9ca8295dea7f47",
+      "resolved_codes": [
+        "provenance-review"
+      ],
+      "inputs": [
+        {
+          "path": "u-boot-port/exynos9820-beyond1lte.dts",
+          "sha256": "755c164de83c025abb1f8eb2001d3a3f361e70d4f9a23e5054fd718ca8df0bee"
+        },
+        {
+          "path": "u-boot-port/exynos9820-common.dtsi",
+          "sha256": "c06a0658fbe8be2d55de5fe27fc53391333ec3a828698cd6fb65d3e6305858c0"
+        },
+        {
+          "path": "u-boot-port/exynos9820.dtsi",
+          "sha256": "a2d5409b976c0dc21b1920d0eebe833f40a3600bab14452f7aa76c9e7475942a"
+        },
+        {
+          "path": "u-boot-port/exynos9820-pinctrl.dtsi",
+          "sha256": "983ee871f94f25bed14e34eca25c9140038c4be4bc1721ce36354cf55df21f3a"
+        },
+        {
+          "path": "u-boot-port/exynos9820-tmu.dtsi",
+          "sha256": "23db6ad95bcccc1dc6f5745a8d1e5b4b0941989446129a312f9555ac68df5705"
+        }
+      ],
+      "evidence": "Differs from the reviewed dts/s10-production-20261026.dts only in one removed power-domains property and the two added no-map reservations dss_low@eb308000 and dss_high@fd900000; same upstream source chain and notices. See docs/public/PROVENANCE.md."
     }
   ]
 }

@@ -1,0 +1,13 @@
+SPDX-License-Identifier: GPL-2.0-only
+
+Native rebuild on the phone (no kernel image needed):
+  B=$HOME/s10-mfc/build; cd $B/linux-src
+  cp ../../kernel/config $B/out/.config
+  make O=$B/out ARCH=arm64 LLVM=1 olddefconfig modules_prepare
+  cp ../../kernel/Module.symvers $B/out/
+  make O=$B/out ARCH=arm64 LLVM=1 -j4 M=$B/modules KBUILD_EXTRA_SYMBOLS=$HOME/s10-mfc/kernel/Module.symvers.oot modules
+  llvm-strip --strip-debug -o deliver/X.ko modules/X/X.ko
+modules/s5p-mfc: mainline 7.3.11 driver plus the changes of github.com/omnipha/linux-samsung-s10-exynos9820
+  at the commit in OMNIPHA_COMMIT, unmodified (difference: s5p-mfc-v13.patch). GPL-2.0.
+modules/s10-mfc-power: new, replaces that project's changes to the clock and power domain drivers.
+tool/: test program from the same project, unmodified.

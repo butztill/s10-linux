@@ -1,0 +1,93 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Keep the OLED dark on the headless S10; a hardware key shows status for 30 s."""
+import glob, os, select, shutil, struct, subprocess, time
+
+SYS = os.environ.get('SYS', '/sys')
+TTY = os.environ.get('TTY', '/dev/tty1')
+INPUT = os.environ.get('INPUT')
+ON_SECONDS = float(os.environ.get('ON_SECONDS', '30'))
+BRIGHTNESS = '60'
+BACKLIGHT = SYS + '/class/backlight/s10-panel/'
+EVENT = struct.Struct('llHHi')
+EV_KEY = 1
+
+
+def write(path, text):
+    try:
+        with open(path, 'w') as f:
+            f.write(text)
+    except OSError as e:
+        print(f'{path}: {e}', flush=True)
+
+
+def keys_device():
+    for name in glob.glob(SYS + '/class/input/event*/device/name'):
+        with open(name) as f:
+            if f.read().strip() == 'gpio-keys':
+                return '/dev/input/' + name.split('/')[-3]
+    raise SystemExit('gpio-keys not found')
+
+
+def status():
+    lines = [time.strftime('%d.%m.%Y %H:%M')]
+    try:
+        ip = subprocess.run(['ip', '-br', '-4', 'address'], capture_output=True, text=True).stdout
+        for row in ip.splitlines():
+            part = row.split()
+            if len(part) > 2 and part[0] != 'lo' and part[1] == 'UP':
+                lines.append(f'{part[0]}: {part[2]}')
+    except OSError:
+        pass
+    try:
+        bat = SYS + '/class/power_supply/max170xx_battery/'
+        with open(bat + 'capacity') as c, open(bat + 'status') as s:
+            lines.append(f'Akku: {c.read().strip()} % ({s.read().strip()})')
+    except OSError:
+        pass
+    for path in ('/', '/mnt/ssd'):
+        if path == '/' or os.path.ismount(path):
+            lines.append(f'{path}: {shutil.disk_usage(path).free / 1e9:.0f} GB frei')
+    return lines
+
+
+def screen(on):
+    # clear first: black OLED pixels are off even if the panel stays powered
+    text = '\033[2J\033[H\033[?25l'
+    if on:
+        text += '\n\n\n' + ''.join(f'  {line}\n' for line in status())
+    write(TTY, text)
+    if on:
+        write(SYS + '/class/graphics/fb0/blank', '0')
+        write(BACKLIGHT + 'bl_power', '0')
+        write(BACKLIGHT + 'brightness', BRIGHTNESS)
+    else:
+        write(BACKLIGHT + 'brightness', '0')
+        write(BACKLIGHT + 'bl_power', '4')
+        write(SYS + '/class/graphics/fb0/blank', '4')
+
+
+def main():
+    if not INPUT:
+        # keep kernel messages from lighting up the console
+        write('/proc/sys/kernel/printk', '1')
+        subprocess.run(['chvt', '1'], check=False)
+    fd = os.open(INPUT or keys_device(), os.O_RDONLY)
+    off_at = None
+    screen(False)
+    while True:
+        wait = None if off_at is None else max(0, off_at - time.monotonic())
+        if select.select([fd], [], [], wait)[0]:
+            data = os.read(fd, EVENT.size)
+            if len(data) < EVENT.size:
+                break
+            _, _, kind, _, value = EVENT.unpack(data)
+            if kind == EV_KEY and value == 1:
+                screen(True)
+                off_at = time.monotonic() + ON_SECONDS
+        elif off_at is not None:
+            screen(False)
+            off_at = None
+
+
+main()

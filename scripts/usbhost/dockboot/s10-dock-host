@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# A dock that is already plugged in at boot never swaps the data role. If there
+# is a PD source on the port and no PC has configured the USB gadget for 20 s,
+# switch the controller to host. Unplugging resets the role by itself.
+SYS=${SYS:-/sys}
+TICK=${TICK:-2}
+PD=$SYS/class/typec/port0/power_operation_mode
+ROLE=$SYS/class/usb_role/10c00000.usb-role-switch/role
+UDC=$SYS/class/udc/10c00000.usb/state
+
+n=0 i=0
+while [ $i -lt 45 ]; do
+	i=$((i + 1))
+	sleep $TICK
+	[ "$(cat $ROLE 2>/dev/null)" != host ] || exit 0
+	if [ "$(cat $PD 2>/dev/null)" = usb_power_delivery ] &&
+	   [ "$(cat $ROLE 2>/dev/null)" = device ] &&
+	   [ "$(cat $UDC 2>/dev/null)" != configured ]; then
+		n=$((n + 1))
+	else
+		n=0
+	fi
+	if [ $n -ge 10 ]; then
+		echo "PD source without a USB host: switching to host mode"
+		echo host > $ROLE
+		exit 0
+	fi
+done

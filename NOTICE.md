@@ -15,6 +15,8 @@ copyright review.
 | U-Boot reference | chiffathefox/u-boot, exynos9820, dec4927b4ad5b789b0854050096fc80250627de7 | Existing dual-license and copyright notices |
 | videobuf2 | Linux video-buffer framework copies in the external camera driver | Byte-identical to the pinned Linux base; existing GNU GPL notices retained, GPLv2 distribution recorded in sidecars |
 | SWu-IKEv2 | fasferraz/SWu-IKEv2 at bf5d258b7298db65e64b43065b153325eba47a9e; reproducible local integration patch | Original GPLv3 text retained; this modified distribution uses GPL-3.0-only |
+| MFC v13 patch and test tool | omnipha/linux-samsung-s10-exynos9820 at f8041259983f16101087ac39fad4cf1fed0bd948 | GPL-2.0 |
+| USB 3 PHY chip layer | Samsung GPL sources, `drivers/s10-usbdp-phy/phy-*` | Original Samsung GPLv2 notices retained |
 | CLAT | toreanderson/clatd v2.1.0 at 5e085f1b1730cb4133623d5738fd447199baf58e | Original Tore Anderson MIT notice retained in both copies |
 | libcamera and desktop components | Component patches under patches/ | Reviewed component-specific licenses and known revisions recorded; private color data excluded and unqualified build inputs remain explicit |
 

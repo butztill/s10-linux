@@ -2,7 +2,7 @@
 
 # Hardware status
 
-Scope: SM-G973F / beyond1lte, Exynos 9820. Updated 2026-10-31. Results refer to
+Scope: SM-G973F / beyond1lte, Exynos 9820. Updated 2026-12-25. Results refer to
 the development installation and are not a qualification of every operating
 state, peripheral, mobile network or S10 variant.
 
@@ -25,6 +25,9 @@ state, peripheral, mobile network or S10 variant.
 | Battery and charging | Battery reporting and ordinary charging work. Battery and charger status can disagree. Automatic fast charging is not enabled; experimental 9-V PD work is not a release feature. |
 | Suspend | s2idle is the default. Stable SYS_SLEEP is unresolved. CPU7 and UFS recovery require further investigation. |
 | CPU C2 idle | A tested development configuration uses group exclusion and a hardware watchdog. This workaround is not a general reliability guarantee. |
+| USB 3 | A hub enumerated at 5 Gbit/s on kernel 7.3.11 with the out-of-tree PHY module. Not qualified across cables, orientations or role changes. |
+| Video codec | MFC decoder and encoder devices register; Samsung firmware required. |
+| NPU | The matrix hardware is not driven. Own programs run on its Cortex-M7; powering NPU0 off hangs the phone. |
 | Other features | USB OTG has limited confirmation; fingerprint and full-device encryption are not qualified. |
 
 No release image is currently provided. Installing these sources does not

@@ -23,6 +23,12 @@ CPU7 offline and produced a UFS Hibern8-exit error. Control runs without the
 firmware sleep call did not reproduce those two failures. The cause remains
 open; no hypervisor or secure-firmware explanation has been established.
 
+Newer, experimental work on Linux 7.3.11:
+
+- [own programs on the NPU's Cortex-M7](drivers/s10-npu/README.md)
+- [video codec (MFC) bring-up](drivers/s10-mfc/README.md)
+- [USB 3 PHY](drivers/s10-usbdp-phy/README.md)
+
 See the [hardware status](docs/public/STATUS.md) for feature limits.
 
 ## Documentation
@@ -81,4 +87,4 @@ python3 -m unittest discover -s tests -p 'test_publication.py'
 ```
 
 The audit must pass before exporting a source snapshot. Publishing this workspace
-or its existing Git history is a separate action and has not been performed.
+or its existing Git history is a separate action.

@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[Unit]
+Description=OLED off unless a key is pressed
+After=systemd-user-sessions.service
+
+[Service]
+ExecStart=/usr/local/sbin/s10-screen
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

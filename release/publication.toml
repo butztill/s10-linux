@@ -50,6 +50,7 @@ include = [
     "release/modules.list",
     "release/modem-source-recovery.json",
     "release/modem-source-recovery.json.license",
+    "scripts/usbhost/**",
 ]
 extra = [
     "release/module-build-review.json",
@@ -119,6 +120,9 @@ public_documents = [
     "u-boot-port/UBOOT.md",
     "userspace/modem/README.md",
     "userspace/vowifi/README.md",
+    "drivers/s10-npu/README.md",
+    "drivers/s10-mfc/README.md",
+    "drivers/s10-usbdp-phy/README.md",
 ]
 exclude = [
     "patches/plasma-camera/0001-s10-usable-camera-controls.patch",

@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Runs before every start of immich.service. Compose reads compose.override.yaml in
+# addition to compose.yaml. With the encoder present this adds the device and the
+# ffmpeg wrapper; without it the file goes away and Immich runs as it always did.
+#   immich-override [off]
+set -eu
+DIR=${DIR:-/var/lib/immich}
+WRAP=${WRAP:-/usr/local/lib/s10-mfc-default/ffmpeg-mfc}
+DEV=${DEV:-/dev/video-mfc-enc}
+F=$DIR/compose.override.yaml
+TAG='# Written by immich-override (S10 video codec). Do not edit.'
+
+if [ -e "$F" ] && [ "$(head -n 1 "$F")" != "$TAG" ]; then
+	echo "$F is not ours, left alone" >&2
+	exit 1
+fi
+if [ "${1:-}" = off ] || [ ! -c "$DEV" ] || [ ! -f "$WRAP" ]; then
+	rm -f "$F"
+	echo "Immich: software video encoding"
+	exit 0
+fi
+cat > "$F.new" <<END
+$TAG
+services:
+  immich-server:
+    # Docker follows the link at each start, so the real number may change
+    devices:
+      - $DEV:/dev/video-mfc-enc
+    volumes:
+      - {type: bind, source: $WRAP, target: /usr/local/bin/ffmpeg, read_only: true, bind: {create_host_path: false}}
+END
+mv "$F.new" "$F"
+echo "Immich: hardware video encoding"
